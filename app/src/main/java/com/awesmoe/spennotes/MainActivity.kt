@@ -3,6 +3,7 @@ package com.awesmoe.spennotes
 import android.content.Context
 import android.content.Intent
 import android.content.SharedPreferences
+import android.content.res.ColorStateList
 import android.graphics.*
 import android.os.Bundle
 import android.view.MotionEvent
@@ -11,11 +12,14 @@ import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.ImageButton
 import android.widget.LinearLayout
+import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -28,6 +32,11 @@ class MainActivity : AppCompatActivity() {
     private lateinit var drawingView: DrawingView
     private lateinit var prefs: SharedPreferences
     private lateinit var serverSwitcher: LinearLayout
+    private lateinit var displayButton: TextView
+
+    private enum class DisplayState { ON, OFF, UNKNOWN, UNSUPPORTED }
+    private var displayState = DisplayState.UNKNOWN
+    private var displayJob: Job? = null
 
     companion object {
         private const val LOCAL_TIMEOUT_MS = 5000
@@ -60,6 +69,9 @@ class MainActivity : AppCompatActivity() {
         }
 
         serverSwitcher = findViewById(R.id.server_switcher)
+
+        displayButton = findViewById(R.id.display_button)
+        displayButton.setOnClickListener { onDisplayButtonClicked() }
     }
 
     override fun onResume() {
@@ -68,6 +80,7 @@ class MainActivity : AppCompatActivity() {
             spenOnly = prefs.getBoolean(SettingsActivity.KEY_SPEN_ONLY, false)
         )
         refreshServerSwitcher()
+        refreshDisplayState()
     }
 
     private fun refreshServerSwitcher() {
@@ -102,6 +115,7 @@ class MainActivity : AppCompatActivity() {
                 setOnClickListener {
                     ServerProfile.setActive(prefs, i)
                     refreshServerSwitcher()
+                    refreshDisplayState()
                 }
             }
             serverSwitcher.addView(btn)
@@ -113,6 +127,72 @@ class MainActivity : AppCompatActivity() {
         if (profiles.isEmpty()) return null
         val idx = ServerProfile.getActive(prefs).coerceIn(0, profiles.size - 1)
         return profiles[idx]
+    }
+
+    private fun showDisplayState(state: DisplayState) {
+        displayState = state
+        // INVISIBLE rather than GONE: servers without /display (404) just show an empty corner
+        displayButton.visibility =
+            if (state == DisplayState.UNSUPPORTED) View.INVISIBLE else View.VISIBLE
+        val (label, color) = when (state) {
+            DisplayState.ON -> "LCD on" to 0xFF2E7D32.toInt()
+            DisplayState.OFF -> "LCD off" to 0xFFC62828.toInt()
+            else -> "LCD ?" to 0xFF757575.toInt()
+        }
+        displayButton.text = label
+        displayButton.setTextColor(color)
+        displayButton.compoundDrawableTintList = ColorStateList.valueOf(color)
+    }
+
+    private fun refreshDisplayState(reportErrors: Boolean = false) {
+        showDisplayState(DisplayState.UNKNOWN)
+        displayRequest("GET", "/display", reportErrors)
+    }
+
+    private fun onDisplayButtonClicked() {
+        // Explicit on/off instead of /display/toggle: requests may be retried via Tailscale
+        // after a local timeout, and a repeated toggle would undo itself.
+        when (displayState) {
+            DisplayState.ON -> displayRequest("POST", "/display/off", reportErrors = true)
+            DisplayState.OFF -> displayRequest("POST", "/display/on", reportErrors = true)
+            else -> refreshDisplayState(reportErrors = true)
+        }
+    }
+
+    private fun displayRequest(method: String, path: String, reportErrors: Boolean) {
+        val profile = getActiveProfile()
+        // Drop any pending answer, it may belong to the previously selected server
+        displayJob?.cancel()
+        if (profile == null) {
+            showDisplayState(DisplayState.UNSUPPORTED)
+            return
+        }
+        displayButton.isEnabled = method == "GET"  // no double taps while switching
+        displayJob = lifecycleScope.launch {
+            val state = try {
+                val (code, body) = withContext(Dispatchers.IO) {
+                    requestFromPi(profile, method, path)
+                }
+                when {
+                    code == 404 -> DisplayState.UNSUPPORTED
+                    code != 200 -> throw Exception("HTTP $code")
+                    else -> when (JSONObject(body).optString("display")) {
+                        "on" -> DisplayState.ON
+                        "off" -> DisplayState.OFF
+                        else -> DisplayState.UNKNOWN
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (reportErrors) {
+                    Toast.makeText(this@MainActivity, "Display: ${e.message}", Toast.LENGTH_SHORT).show()
+                }
+                DisplayState.UNKNOWN
+            }
+            displayButton.isEnabled = true
+            showDisplayState(state)
+        }
     }
 
     private fun piRequest(
@@ -144,16 +224,27 @@ class MainActivity : AppCompatActivity() {
     private fun postToPi(path: String, body: String? = null): Int {
         val profile = getActiveProfile()
             ?: throw Exception("No server configured")
+        return requestFromPi(profile, "POST", path, body).first
+    }
 
-        fun attempt(ip: String, port: Int, timeoutMs: Int): Int {
+    /** Returns HTTP status and response body (only read for /display). Tries local IP, then Tailscale. */
+    private fun requestFromPi(
+        profile: ServerProfile,
+        method: String,
+        path: String,
+        body: String? = null
+    ): Pair<Int, String> {
+        fun attempt(ip: String, port: Int, timeoutMs: Int): Pair<Int, String> {
             if (ip.isBlank()) throw Exception("No IP configured")
             val base = "http://$ip:$port"
             val connection = (URL("$base$path").openConnection() as HttpURLConnection).apply {
                 connectTimeout = timeoutMs
                 readTimeout = 5000
-                requestMethod = "POST"
-                setRequestProperty("Content-Type", "application/json")
-                doOutput = true
+                requestMethod = method
+                if (method == "POST") {
+                    setRequestProperty("Content-Type", "application/json")
+                    doOutput = true
+                }
             }
             try {
                 if (body != null) {
@@ -162,7 +253,12 @@ class MainActivity : AppCompatActivity() {
                         writer.flush()
                     }
                 }
-                return connection.responseCode
+                val code = connection.responseCode
+                // Only /display replies matter; a failed body read must not cause a note to be re-sent
+                val response = if (code == 200 && path.startsWith("/display")) {
+                    connection.inputStream.bufferedReader().use { it.readText() }
+                } else ""
+                return code to response
             } finally {
                 connection.disconnect()
             }
