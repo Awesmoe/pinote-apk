@@ -31,6 +31,12 @@ class MainActivity : AppCompatActivity() {
 
     companion object {
         private const val LOCAL_TIMEOUT_MS = 5000
+
+        // Must match pinote.h: MAX_STROKES_PER_NOTE / MAX_POINTS_PER_STROKE.
+        // Beyond these the server's parser silently truncates (HTTP still says 200),
+        // so enforcement has to happen here.
+        private const val MAX_STROKES_PER_NOTE = 50
+        private const val MAX_POINTS_PER_STROKE = 256
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -195,11 +201,25 @@ class MainActivity : AppCompatActivity() {
         val strokes = drawingView.getStrokes()
         if (strokes.isEmpty()) return
 
+        // Server drops strokes beyond its per-note cap without any error — refuse here
+        // so the user knows instead of losing ink invisibly.
+        if (strokes.size > MAX_STROKES_PER_NOTE) {
+            AlertDialog.Builder(this)
+                .setTitle("Note too complex")
+                .setMessage(
+                    "The Pi stores up to $MAX_STROKES_PER_NOTE strokes per note.\n" +
+                    "Lift the pen less often, or send this one in parts."
+                )
+                .setPositiveButton("OK", null)
+                .show()
+            return
+        }
+
         // Single-pass bounding box
         var minX = Float.MAX_VALUE
         var minY = Float.MAX_VALUE
-        var maxX = Float.MIN_VALUE
-        var maxY = Float.MIN_VALUE
+        var maxX = -Float.MAX_VALUE
+        var maxY = -Float.MAX_VALUE
         for (stroke in strokes) {
             for (point in stroke) {
                 if (point.x < minX) minX = point.x
@@ -212,7 +232,7 @@ class MainActivity : AppCompatActivity() {
         val strokesArray = JSONArray()
         strokes.forEach { stroke ->
             val pointsArray = JSONArray()
-            stroke.forEach { point ->
+            downsampleStroke(stroke, MAX_POINTS_PER_STROKE).forEach { point ->
                 pointsArray.put(JSONObject().apply {
                     put("x", point.x - minX)
                     put("y", point.y - minY)
@@ -231,6 +251,24 @@ class MainActivity : AppCompatActivity() {
         piRequest("/receive_note", json.toString(), "Note sent!", "Failed to send note") {
             drawingView.clear()
         }
+    }
+
+    /**
+     * Stride-sample a stroke down to maxPoints (first and last point always kept) so it
+     * fits the Pi's per-stroke cap — past that cap the server amputates the stroke tail
+     * mid-array while still replying HTTP 200. Decimation is invisible at note scale;
+     * the bounding box below is computed from the full stroke, so normalized coordinates
+     * stay non-negative regardless of which points survive sampling.
+     */
+    private fun downsampleStroke(stroke: List<PointF>, maxPoints: Int): List<PointF> {
+        if (stroke.size <= maxPoints) return stroke
+        val step = (stroke.size - 1).toDouble() / (maxPoints - 1)
+        val out = ArrayList<PointF>(maxPoints)
+        for (i in 0 until maxPoints) {
+            out.add(PointF(stroke[Math.round(i * step).toInt()]))
+        }
+        out[out.size - 1] = PointF(stroke[stroke.size - 1])  // exact endpoint, FP-rounding insurance
+        return out
     }
 }
 
